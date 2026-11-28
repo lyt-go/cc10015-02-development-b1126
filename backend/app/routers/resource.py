@@ -9,8 +9,17 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
+from app.schemas import (
+    ActionPayload,
+    ActionResult,
+    EntryPayload,
+    MergeSamplePayload,
+    PageResult,
+    SelectSourcePayload,
+)
 from app.services import service_for
+from app.services.analysis_request import AnalysisRequestService
+from app.services.sample_registry import SampleRegistryService
 from app.store import store
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
@@ -140,6 +149,49 @@ def cross_links() -> dict[str, Any]:
     return {"links": links}
 
 
+@router.get("/sample-sources/{sample_no}")
+def sample_sources(sample_no: str) -> dict[str, Any]:
+    """样品来源清单：凭样品编号返回区分同号样品的全部登记记录。
+
+    每条记录按采集站位和采集记录定位具体样品，分开列明水样与拖网登记来源，
+    并带账面确认状态与归并去向，供实验员选样和库管审批。
+    """
+    service = SampleRegistryService()
+    items = service.list_sources(sample_no)
+    return {
+        "样品编号": sample_no,
+        "total": len(items),
+        "items": items,
+    }
+
+
+@router.post("/sample_registry/merge", response_model=ActionResult)
+def merge_sample_registry(payload: MergeSamplePayload) -> ActionResult:
+    """库管归并同一水样的重复登记，回执说明申请引用是否延续到合并项。"""
+    service = SampleRegistryService()
+    entry, message, detail = service.merge_duplicate(
+        payload.survivor_id, payload.duplicate_id, payload.evidence)
+    return ActionResult(ok=entry is not None, message=message, entry=entry, detail=detail or None)
+
+
+@router.post("/analysis_request/{entry_id}/select-source", response_model=ActionResult)
+def select_analysis_source(entry_id: int, payload: SelectSourcePayload) -> ActionResult:
+    """实验员持样品来源清单，为申请选定一条具体登记记录。"""
+    service = AnalysisRequestService()
+    entry, message = service.select_source(entry_id, payload.registry_id)
+    return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+@router.get("/analysis_request/{entry_id}/source")
+def analysis_source_detail(entry_id: int) -> dict[str, Any]:
+    """批准结果反查样品来源：历史冻结快照 + 当前合并项取样位置。"""
+    service = AnalysisRequestService()
+    detail = service.source_detail(entry_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"分析申请单 {entry_id} 不存在或已归档")
+    return detail
+
+
 @router.get("/{module}", response_model=PageResult[dict])
 def list_entries(
     module: str,
@@ -206,6 +258,9 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
     entry, missing = service.create_entry(payload.values)
     if missing:
+        # 选样/归属/账面类业务拒绝返回的是完整原因，而非字段名缺失。
+        if len(missing) == 1 and ("拒绝" in missing[0] or "不一致" in missing[0]):
+            return ActionResult(ok=False, message=missing[0])
         return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
     return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
 
